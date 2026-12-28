@@ -64,7 +64,13 @@ impl SessionMode {
 }
 
 cfg_if! {
-    if #[cfg(feature = "max-sessions-64")] {
+    if #[cfg(feature = "max-sessions-256")] {
+        /// Max number of supported sessions
+        pub const MAX_SESSIONS: usize = 256;
+    } else if #[cfg(feature = "max-sessions-128")] {
+        /// Max number of supported sessions
+        pub const MAX_SESSIONS: usize = 128;
+    } else if #[cfg(feature = "max-sessions-64")] {
         /// Max number of supported sessions
         pub const MAX_SESSIONS: usize = 64;
     } else if #[cfg(feature = "max-sessions-32")] {

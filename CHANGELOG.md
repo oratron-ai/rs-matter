@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* New: the features `max-sessions-128` and `max-sessions-256`, for controllers of many devices. After a power cut a controller opens a CASE session to each device while each device opens one to it, so it needs about two per device
 * Fix: a reliable message over UDP which nobody takes in time is dropped without an ACK, so that its sender retransmits it, rather than holding up all other messages (#723)
 * Fix: MRP retransmissions use a random jitter, so that nodes which send at the same moment do not retransmit in lockstep (#723)
 * New: several nodes on the same host can share one built-in mDNS responder, `SharedBuiltinMdns`. Each node is served while it runs, and one of them at a time runs the responder for all; in the stack, each stack gets a `SharedMdns` with its own node (#722)

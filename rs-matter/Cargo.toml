@@ -150,6 +150,8 @@ max-targets-per-acl-2 = ["rs-matter-node-core/max-targets-per-acl-2"]
 max-targets-per-acl-1 = ["rs-matter-node-core/max-targets-per-acl-1"]
 
 # Number of sessions.
+max-sessions-256 = ["rs-matter-node-core/max-sessions-256"]
+max-sessions-128 = ["rs-matter-node-core/max-sessions-128"]
 max-sessions-64 = ["rs-matter-node-core/max-sessions-64"]
 max-sessions-32 = ["rs-matter-node-core/max-sessions-32"]
 # Default number of sessions (Matter requires a minimum of 3 sessions per fabric).
