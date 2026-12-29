@@ -193,6 +193,16 @@ max-resolve-candidates-2 = ["rs-matter-transport/max-resolve-candidates-2"]
 # No failover: only the best-scored address is ever tried.
 max-resolve-candidates-1 = ["rs-matter-transport/max-resolve-candidates-1"]
 
+# Number of mDNS resolves that can be in flight at the same time. A resolve for a peer
+# that is gone takes as long as its timeout, so a controller of many devices needs more.
+max-resolves-32 = ["rs-matter-transport/max-resolves-32"]
+max-resolves-16 = ["rs-matter-transport/max-resolves-16"]
+max-resolves-8 = ["rs-matter-transport/max-resolves-8"]
+max-resolves-4 = ["rs-matter-transport/max-resolves-4"]
+max-resolves-2 = ["rs-matter-transport/max-resolves-2"]
+# Default number of resolves in flight.
+max-resolves-1 = ["rs-matter-transport/max-resolves-1"]
+
 # Size (in bytes) of the key-value persistence scratch buffer owned by `Matter`.
 kv-blob-store-65536 = ["rs-matter-dm-core/kv-blob-store-65536"]
 kv-blob-store-32768 = ["rs-matter-dm-core/kv-blob-store-32768"]

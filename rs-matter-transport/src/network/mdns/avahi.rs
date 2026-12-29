@@ -28,23 +28,27 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use futures_lite::{Stream, StreamExt};
 
+use zbus::names::UniqueName;
+use zbus::proxy::OwnerChangedStream;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
-use zbus::{Connection, Proxy};
+use zbus::{message, Connection, MatchRule, MessageStream, Proxy};
 
-use crate::error::Error;
-use crate::network::mdns::{DottedName, MdnsRemoteService};
-use crate::network::MatterLocalService;
-use crate::utils::futures::{select, select3, Coalesce, Either, Either3};
+use crate::error::{Error, ErrorCode};
+use crate::network::mdns::{serve_resolve_slots, DottedName, MdnsRemoteService, MAX_RESOLVES};
+use crate::network::{MatterLocalService, MatterRemoteService};
+use crate::utils::futures::{join, select, select3, select4, Coalesce, Either, Either3};
 use crate::utils::storage;
+use crate::utils::sync::MultiSignal;
 use crate::utils::timers::{Duration, Timer};
 use crate::utils::zbus_proxies::avahi::entry_group::EntryGroupProxy;
 use crate::utils::zbus_proxies::avahi::record_browser::RecordBrowserProxy;
 use crate::utils::zbus_proxies::avahi::server2::Server2Proxy;
 use crate::utils::zbus_proxies::avahi::service_browser::ServiceBrowserProxy;
+use crate::utils::zbus_proxies::avahi::service_resolver::{Found, ServiceResolverProxy};
 use crate::MdnsResponder;
 use crate::TransportHost;
 
-/// Frees an Avahi browser (a service or a record browser) even if the future
+/// Frees an Avahi browser or resolver (they are all freed alike) even if the future
 /// that owns it is cancelled (dropped) mid-loop, or fails - otherwise the browser
 /// leaks on the daemon.
 ///
@@ -162,10 +166,147 @@ where
     }
 }
 
+/// The outcome of the service resolvers of a connection, by their paths: the service, or
+/// `None` if it was not found.
+///
+/// Avahi 0.8 as released looks from when a resolver is prepared, not from when it is
+/// started, and signals a service it has in its cache only once. So the signal could come
+/// before we listen for the path of that resolver. That is why there is one listener for
+/// all resolvers, which is there before them.
+struct ResolverSignals(MultiSignal<VecDeque<(OwnedObjectPath, Option<ResolvedService>)>>);
+
+impl ResolverSignals {
+    const fn new() -> Self {
+        Self(MultiSignal::new(VecDeque::new()))
+    }
+
+    /// Listen to the Avahi there is now. Anybody on the bus can send us a signal, so this
+    /// goes by the unique name of its connection: `zbus` does not check a well-known one.
+    async fn subscribe(connection: &Connection) -> Result<Listener, Error> {
+        let avahi = Server2Proxy::new(connection).await?;
+        let owners = avahi.inner().receive_owner_changed().await?;
+
+        // Any call will do. It starts Avahi if need be.
+        let reply = avahi.inner().call_method("GetVersionString", &()).await?;
+        let owner = reply.header().sender().map(|name| name.to_owned());
+        let owner = owner.ok_or(ErrorCode::MdnsError)?;
+
+        let rule = MatchRule::builder()
+            .msg_type(message::Type::Signal)
+            .sender(owner.clone())?
+            .interface("org.freedesktop.Avahi.ServiceResolver")?
+            .build();
+
+        Ok(Listener {
+            signals: MessageStream::for_match_rule(rule, connection, None).await?,
+            owners,
+            owner,
+        })
+    }
+
+    /// Notes what the resolvers signal. Reads the signals all the time, as a stream that is
+    /// not read holds up the connection (see [`QueuingStream`]).
+    ///
+    /// Ends when Avahi restarts, which then knows nothing of our resolvers and services.
+    async fn run(&self, listener: Listener) -> Result<(), Error> {
+        let Listener {
+            mut signals,
+            mut owners,
+            owner,
+        } = listener;
+
+        loop {
+            let message = match select(signals.next(), owners.next()).await {
+                Either::First(Some(message)) => message?,
+                Either::Second(Some(Some(now))) if now == owner => continue,
+                _ => {
+                    warn!("Avahi restarted or went away");
+                    return Err(ErrorCode::MdnsError.into());
+                }
+            };
+
+            let Some(path) = message.header().path().map(|path| path.to_owned()) else {
+                continue;
+            };
+
+            // Anything but `Found` is a failure.
+            let resolved = Found::from_message(message).and_then(|found| {
+                let args = found.args().ok()?;
+
+                Some(ResolvedService {
+                    name: args.name.to_string(),
+                    host: args.host.to_string(),
+                    interface: args.interface,
+                    ips: vec![args.address.parse().ok()?],
+                    port: args.port,
+                    txt: args.txt.clone(),
+                })
+            });
+
+            self.note(path.into(), resolved);
+        }
+    }
+
+    fn note(&self, path: OwnedObjectPath, resolved: Option<ResolvedService>) {
+        self.0.modify(|outcomes| {
+            // What a resolver says last is what holds
+            outcomes.retain(|(of, _)| *of != path);
+
+            // Some may be left of resolvers which signalled just as they were freed
+            if outcomes.len() == MAX_RESOLVER_OUTCOMES {
+                outcomes.pop_front();
+            }
+
+            outcomes.push_back((path, resolved));
+
+            (true, ())
+        });
+    }
+
+    /// Wait for the outcome of the resolver with this path.
+    async fn wait(&self, path: &OwnedObjectPath) -> Option<ResolvedService> {
+        self.0
+            .wait(|outcomes| {
+                let index = outcomes.iter().position(|(of, _)| of == path)?;
+
+                outcomes.remove(index).map(|(_, resolved)| resolved)
+            })
+            .await
+    }
+
+    fn forget(&self, path: &OwnedObjectPath) {
+        self.0.modify(|outcomes| {
+            outcomes.retain(|(of, _)| of != path);
+
+            (false, ())
+        });
+    }
+}
+
+/// What [`ResolverSignals`] listens to.
+struct Listener {
+    signals: MessageStream,
+    owners: OwnerChangedStream<'static>,
+    /// The connection of Avahi
+    owner: UniqueName<'static>,
+}
+
 /// Avahi constant for "any interface"
 const AVAHI_IF_UNSPEC: i32 = -1;
 /// Avahi constant for "any protocol" (IPv4 or IPv6)
 const AVAHI_PROTO_UNSPEC: i32 = -1;
+/// Avahi constant for IPv4
+const AVAHI_PROTO_INET: i32 = 0;
+/// Avahi constant for IPv6
+const AVAHI_PROTO_INET6: i32 = 1;
+
+/// How long (ms) to wait before looking for a service again.
+const RESOLVE_PAUSE_MS: u64 = 250;
+/// The most outcomes of resolvers to keep: one for each there can be, of two per slot, and
+/// as many again.
+const MAX_RESOLVER_OUTCOMES: usize = 4 * MAX_RESOLVES;
+/// After how many failures in a row a resolve takes Avahi to be out of order.
+const MAX_RESOLVE_FAILURES: usize = 3;
 
 /// The `IN` DNS class.
 const DNS_CLASS_IN: u16 = 1;
@@ -174,6 +315,9 @@ const DNS_TYPE_A: u16 = 1;
 /// The `AAAA` DNS record type.
 const DNS_TYPE_AAAA: u16 = 28;
 
+/// The most addresses to take of one host. Whoever answers for it can claim any number,
+/// and to read them all would hold up the resolve.
+const MAX_HOST_ADDRS: usize = 16;
 /// Upper bound (ms) on reading a host's addresses from Avahi's cache, in case
 /// the daemon never signals the end of it.
 const HOST_ADDRS_TIMEOUT_MS: u64 = 500;
@@ -207,12 +351,22 @@ impl AvahiMdns {
     pub async fn run(&mut self, node: &dyn TransportHost) -> Result<(), Error> {
         let connection = self.connection.clone();
 
+        // Before the first resolve, see `ResolverSignals`.
+        let signals = ResolverSignals::new();
+        let mut listen = pin!(signals.run(ResolverSignals::subscribe(&connection).await?));
+
         let responder = node.transport().mdns_responder();
         let mut respond = pin!(self.run_respond(node));
-        let mut resolve = pin!(Self::run_resolve(node, &responder, &connection));
+        let mut resolve = pin!(serve_resolve_slots(|slot| Self::run_resolve(
+            node,
+            &responder,
+            &connection,
+            &signals,
+            slot
+        )));
         let mut browse = pin!(Self::run_browse(node, &responder, &connection));
 
-        select3(&mut respond, &mut resolve, &mut browse)
+        select4(&mut listen, &mut respond, &mut resolve, &mut browse)
             .coalesce()
             .await
     }
@@ -242,120 +396,156 @@ impl AvahiMdns {
         }
     }
 
-    /// Service operational-resolve requests via Avahi over DBus.
-    ///
-    /// This uses a **live `ServiceBrowser`** on the operational service type
-    /// (`_matter._tcp`) and only resolves the target once the browser reports the
-    /// matching instance appearing — rather than polling Avahi's `ResolveService`
-    /// on the target's name.
-    ///
-    /// That distinction matters a great deal in practice. `ResolveService` on an
-    /// instance that does not exist *yet* blocks for Avahi's full resolve timeout
-    /// (~5 s) before failing, and does not aggressively re-query afterwards — so
-    /// polling it while waiting for a device to come up wastes ~5 s per attempt
-    /// and can lag many tens of seconds behind the record actually being
-    /// published. This is exactly the situation for a device that has just been
-    /// told to join Thread: its operational `_matter._tcp` record appears (via the
-    /// Border Router's SRP advertising proxy) a fraction of a second after it
-    /// attaches, and a browser fires `ItemNew` for it essentially immediately,
-    /// whereas name-resolve polling would only notice it much later. Once the
-    /// instance exists, resolving it is near-instant.
+    /// Service the operational-resolve requests in `slot` via Avahi over DBus. All slots
+    /// are served side by side.
     async fn run_resolve(
         node: &dyn TransportHost,
         responder: &MdnsResponder<'_>,
         connection: &Connection,
+        signals: &ResolverSignals,
+        slot: usize,
     ) -> Result<(), Error> {
         loop {
-            let service = responder.wait_resolve_request().await;
+            let service = responder.wait_resolve_request_in(slot).await;
 
-            // The label we're looking for (e.g. `<compressed-fabric>-<node-id>`),
-            // and the full instance name to deposit under.
-            let mut name_buf: storage::String<128> = storage::String::new();
-            service.instance_name(&mut name_buf);
-            let target_label = name_buf
-                .split('.')
-                .next()
-                .unwrap_or(name_buf.as_str())
-                .to_string();
-            let service_type = service.service_type();
+            // A resolver keeps to the interface and the protocol on which it first hears of
+            // the service. There is one for each protocol, so what somebody else says on one
+            // does not hide the service on the other.
+            let resolve = |protocol| {
+                Self::resolve_over(
+                    node, responder, connection, signals, slot, &service, protocol,
+                )
+            };
+            let (ipv6, ipv4) = join(resolve(AVAHI_PROTO_INET6), resolve(AVAHI_PROTO_INET)).await;
 
-            let avahi = Server2Proxy::new(connection).await?;
+            // One is enough
+            ipv6.or(ipv4)?;
+        }
+    }
 
-            // A live browser on the operational service type. `ItemNew` fires as
-            // soon as Avahi sees the record on the wire.
-            let browser_path = avahi
-                .service_browser_prepare(AVAHI_IF_UNSPEC, AVAHI_PROTO_UNSPEC, service_type, "", 0)
-                .await?;
-            let browser = ServiceBrowserProxy::builder(connection)
-                .path(browser_path)?
-                .build()
-                .await?;
+    /// Look for `service` over `protocol` for as long as the request in `slot` is in
+    /// flight. Fails only if Avahi does so repeatedly, as that may pass, and other
+    /// resolves are not to end with this one.
+    async fn resolve_over(
+        node: &dyn TransportHost,
+        responder: &MdnsResponder<'_>,
+        connection: &Connection,
+        signals: &ResolverSignals,
+        slot: usize,
+        service: &MatterRemoteService,
+        protocol: i32,
+    ) -> Result<(), Error> {
+        let mut failures = 0;
 
-            // Frees the browser on errors and cancellation too (see `BrowserGuard`).
-            let guard = BrowserGuard::new(browser.inner());
+        while responder.resolve_in_flight_in(slot) {
+            let looked = Self::look_over(
+                node, responder, connection, signals, slot, service, protocol,
+            )
+            .await;
 
-            // Only the instance we're waiting for.
-            let mut items = QueuingStream::new(browser.receive_item_new().await?, |signal| {
-                signal
-                    .args()
-                    .is_ok_and(|args| args.name.eq_ignore_ascii_case(&target_label))
-            });
-            items.queue_during(browser.start()).await?;
+            if let Err(e) = looked {
+                failures += 1;
 
-            while node.transport().mdns_resolve_in_flight() {
-                let tick = Timer::after(Duration::from_millis(BROWSE_POLL_INTERVAL_MS));
+                if failures == MAX_RESOLVE_FAILURES {
+                    return Err(e);
+                }
 
-                let signal = match select(items.next(), tick).await {
-                    Either::First(Some(signal)) => signal,
-                    Either::First(None) => break, // browser stream ended
-                    Either::Second(_) => continue, // re-check in-flight
-                };
-
-                let Ok(args) = signal.args() else { continue };
-
-                // The instance exists now, so this resolve is near-instant.
-                let Some(mut resolved) = items
-                    .queue_during(resolve_browsed(
-                        &avahi,
-                        args.interface,
-                        args.protocol,
-                        args.name,
-                        args.type_,
-                        args.domain,
-                    ))
-                    .await
-                else {
-                    continue;
-                };
-
-                // All of the peer's addresses, so the transport can rank them.
-                items
-                    .queue_during(resolved.add_cached_host_addrs(connection, &avahi))
-                    .await;
-
-                debug!("Avahi resolved {}: {:?}", name_buf, resolved.ips);
-
-                let txt_pairs = txt_pairs(&resolved.txt);
-                // Deposit under the full requested instance name (the transport
-                // matches on it). `name` from the browser is the bare label.
-                node.transport().try_deposit_mdns_resolve(
-                    &MdnsRemoteService {
-                        instance_name: DottedName(name_buf.as_str()),
-                        port: Some(resolved.port),
-                        addrs: resolved.ips.iter().copied(),
-                        txt: txt_pairs.iter().copied(),
-                        scope_id: resolved.scope_id(),
-                    },
-                    // The Avahi daemon owns the host A/AAAA records; this backend never
-                    // sees the local interface addresses.
-                    &[],
-                );
+                warn!("Avahi resolve failed: {:?}", e);
+            } else {
+                failures = 0;
             }
 
-            // Unread items could hold up the reply to `Free`
-            drop(items);
-            guard.free().await;
+            let pause = pin!(Timer::after(Duration::from_millis(RESOLVE_PAUSE_MS)));
+            select(pin!(responder.wait_resolve_end_in(slot)), pause).await;
         }
+
+        Ok(())
+    }
+
+    /// Look for `service` once, and deposit what is found.
+    ///
+    /// This uses a `ServiceResolver` for the name of the service. It asks the network at
+    /// once and then again, and also hears of a service that turns up while it runs, e.g. a
+    /// device that has just joined its Thread network. After ~5 s it gives up. Unlike the
+    /// `ResolveService` call it can be freed before, so it holds up nothing when nobody
+    /// waits for the answer any more.
+    ///
+    /// A browser would signal every service of its type there is. Anybody on the network
+    /// can make these thousands, for each resolve in flight.
+    async fn look_over(
+        node: &dyn TransportHost,
+        responder: &MdnsResponder<'_>,
+        connection: &Connection,
+        signals: &ResolverSignals,
+        slot: usize,
+        service: &MatterRemoteService,
+        protocol: i32,
+    ) -> Result<(), Error> {
+        // The full instance name to deposit under, and the label Avahi knows it by
+        // (e.g. `<compressed-fabric>-<node-id>`).
+        let mut name_buf: storage::String<128> = storage::String::new();
+        service.instance_name(&mut name_buf);
+        let label = name_buf.split('.').next().unwrap_or(name_buf.as_str());
+
+        let avahi = Server2Proxy::new(connection).await?;
+        let resolver_path = avahi
+            .service_resolver_prepare(
+                AVAHI_IF_UNSPEC,
+                protocol,
+                label,
+                service.service_type(),
+                "",
+                AVAHI_PROTO_UNSPEC,
+                0,
+            )
+            .await?;
+        let resolver = ServiceResolverProxy::builder(connection)
+            .path(resolver_path.clone())?
+            .build()
+            .await?;
+
+        // Frees the resolver on errors and cancellation too (see `BrowserGuard`).
+        let guard = BrowserGuard::new(resolver.inner());
+
+        resolver.start().await?;
+
+        let resolved = {
+            let end = pin!(responder.wait_resolve_end_in(slot));
+
+            match select(end, pin!(signals.wait(&resolver_path))).await {
+                Either::First(()) => None,
+                Either::Second(resolved) => resolved,
+            }
+        };
+
+        guard.free().await;
+        signals.forget(&resolver_path);
+
+        let Some(mut resolved) = resolved else {
+            return Ok(());
+        };
+
+        // All of the peer's addresses, so the transport can rank them.
+        resolved.add_cached_host_addrs(connection, &avahi).await;
+
+        debug!("Avahi resolved {}: {:?}", name_buf, resolved.ips);
+
+        let txt_pairs = txt_pairs(&resolved.txt);
+        // Deposit under the full requested instance name (the transport matches on it).
+        node.transport().try_deposit_mdns_resolve(
+            &MdnsRemoteService {
+                instance_name: DottedName(name_buf.as_str()),
+                port: Some(resolved.port),
+                addrs: resolved.ips.iter().copied(),
+                txt: txt_pairs.iter().copied(),
+                scope_id: resolved.scope_id(),
+            },
+            // The Avahi daemon owns the host A/AAAA records; this backend never
+            // sees the local interface addresses.
+            &[],
+        );
+
+        Ok(())
     }
 
     /// Service commissionable-browse requests via Avahi over DBus.
@@ -636,17 +826,17 @@ impl ResolvedService {
         // Frees the browser on errors and cancellation too (see `BrowserGuard`).
         let guard = BrowserGuard::new(browser.inner());
 
-        let mut item_new_stream = browser.receive_item_new().await?;
+        let mut items = QueuingStream::new(browser.receive_item_new().await?, |_| true);
         let mut cache_exhausted_stream = browser.receive_cache_exhausted().await?;
         let mut failure_stream = browser.receive_failure().await?;
-        browser.start().await?;
+        items.queue_during(browser.start()).await?;
 
         let mut timer = pin!(Timer::after(Duration::from_millis(HOST_ADDRS_TIMEOUT_MS)));
 
-        loop {
+        while self.ips.len() < MAX_HOST_ADDRS {
             // Items go first: the cached ones are signalled before
             // `CacheExhausted`, so they are all queued once it is.
-            let item = pin!(item_new_stream.next());
+            let item = pin!(items.next());
             let end = pin!(select(cache_exhausted_stream.next(), failure_stream.next()));
 
             let Either3::First(Some(signal)) = select3(item, end, &mut timer).await else {
@@ -669,7 +859,7 @@ impl ResolvedService {
         }
 
         // Unread signals could hold up the reply to `Free`
-        drop((item_new_stream, cache_exhausted_stream, failure_stream));
+        drop((items, cache_exhausted_stream, failure_stream));
         guard.free().await;
 
         Ok(())

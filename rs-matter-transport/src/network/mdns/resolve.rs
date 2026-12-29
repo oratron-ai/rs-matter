@@ -29,9 +29,9 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 use zbus::Connection;
 
 use crate::error::Error;
-use crate::network::mdns::{DottedName, MdnsRemoteService};
+use crate::network::mdns::{serve_resolve_slots, DottedName, MdnsRemoteService};
 use crate::network::MatterLocalService;
-use crate::utils::futures::{select3, Coalesce};
+use crate::utils::futures::{select, select3, Coalesce};
 use crate::utils::storage;
 use crate::utils::timers::{Duration, Timer};
 use crate::utils::zbus_proxies::resolve::manager::ManagerProxy;
@@ -95,7 +95,12 @@ impl ResolveMdns {
 
         let responder = node.transport().mdns_responder();
         let mut respond = pin!(self.run_respond(node));
-        let mut resolve = pin!(Self::run_resolve(node, &responder, &connection));
+        let mut resolve = pin!(serve_resolve_slots(|slot| Self::run_resolve(
+            node,
+            &responder,
+            &connection,
+            slot
+        )));
         let mut browse = pin!(Self::run_browse(node, &responder, &connection));
 
         select3(&mut respond, &mut resolve, &mut browse)
@@ -180,15 +185,16 @@ impl ResolveMdns {
         }
     }
 
-    /// Service operational-resolve requests: resolve the requested instance and
+    /// Service the operational-resolve requests in `slot`: resolve the requested instance and
     /// deposit its address + MRP params, while the resolve is in flight.
     async fn run_resolve(
         node: &dyn TransportHost,
         responder: &MdnsResponder<'_>,
         connection: &Connection,
+        slot: usize,
     ) -> Result<(), Error> {
         loop {
-            let service = responder.wait_resolve_request().await;
+            let service = responder.wait_resolve_request_in(slot).await;
 
             let mut name_buf: storage::String<128> = storage::String::new();
             service.instance_name(&mut name_buf);
@@ -197,16 +203,21 @@ impl ResolveMdns {
 
             let resolve = ManagerProxy::new(connection).await?;
 
-            while node.transport().mdns_resolve_in_flight() {
-                if let Ok((srv_data, txt_data, _cn, _ct, _cd, _fl)) = resolve
-                    .resolve_service(IF_INDEX_ANY, &label, service_type, "local", AF_UNSPEC, 0)
-                    .await
-                {
-                    Self::deposit_resolve(node, name_buf.as_str(), &srv_data, &txt_data);
-                }
+            let look = async {
+                loop {
+                    if let Ok((srv_data, txt_data, _cn, _ct, _cd, _fl)) = resolve
+                        .resolve_service(IF_INDEX_ANY, &label, service_type, "local", AF_UNSPEC, 0)
+                        .await
+                    {
+                        Self::deposit_resolve(node, name_buf.as_str(), &srv_data, &txt_data);
+                    }
 
-                Timer::after(Duration::from_millis(QUERY_POLL_INTERVAL_MS)).await;
-            }
+                    Timer::after(Duration::from_millis(QUERY_POLL_INTERVAL_MS)).await;
+                }
+            };
+
+            // The call for a service that is not there can take long: do not wait for it.
+            select(pin!(look), pin!(responder.wait_resolve_end_in(slot))).await;
         }
     }
 

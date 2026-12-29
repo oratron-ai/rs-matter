@@ -913,6 +913,34 @@ cfg_if! {
     }
 }
 
+cfg_if! {
+    if #[cfg(feature = "max-resolves-32")] {
+        /// How many mDNS resolves can be in flight at the same time. More wait for one of
+        /// them to end. Configurable via the `max-resolves-*` features.
+        pub const MAX_RESOLVES: usize = 32;
+    } else if #[cfg(feature = "max-resolves-16")] {
+        /// How many mDNS resolves can be in flight at the same time. More wait for one of
+        /// them to end. Configurable via the `max-resolves-*` features.
+        pub const MAX_RESOLVES: usize = 16;
+    } else if #[cfg(feature = "max-resolves-8")] {
+        /// How many mDNS resolves can be in flight at the same time. More wait for one of
+        /// them to end. Configurable via the `max-resolves-*` features.
+        pub const MAX_RESOLVES: usize = 8;
+    } else if #[cfg(feature = "max-resolves-4")] {
+        /// How many mDNS resolves can be in flight at the same time. More wait for one of
+        /// them to end. Configurable via the `max-resolves-*` features.
+        pub const MAX_RESOLVES: usize = 4;
+    } else if #[cfg(feature = "max-resolves-2")] {
+        /// How many mDNS resolves can be in flight at the same time. More wait for one of
+        /// them to end. Configurable via the `max-resolves-*` features.
+        pub const MAX_RESOLVES: usize = 2;
+    } else { // Default (`max-resolves-1`)
+        /// How many mDNS resolves can be in flight at the same time. More wait for one of
+        /// them to end. Configurable via the `max-resolves-*` features.
+        pub const MAX_RESOLVES: usize = 1;
+    }
+}
+
 /// A single ranked candidate address for a resolved peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResolvedAddr {
@@ -960,12 +988,11 @@ pub(crate) fn merge_resolve_candidate(
     true
 }
 
-/// The state of the single in-flight mDNS resolve "rendezvous" shared between
-/// `Transport::resolve` callers and the running mDNS
-/// responder.
+/// The state of one of the [`MAX_RESOLVES`] slots in which `Transport::resolve` callers
+/// and the running mDNS responder meet.
 ///
-/// At most one resolve is in flight at a time; callers serialize on the `Idle`
-/// state. See `Matter::resolve` for the protocol.
+/// Each slot serves one resolve at a time; callers wait for one that is `Idle`. See
+/// `Transport::resolve` for the protocol.
 #[derive(Debug, Clone)]
 pub(crate) enum MdnsResolveState {
     /// No resolve in progress; a caller may place a request.
@@ -975,12 +1002,11 @@ pub(crate) enum MdnsResolveState {
     /// The responder picked up the request and sent the query; awaiting an answer.
     InFlight { service: MatterRemoteService },
     /// The responder deposited the resolved addresses + MRP/session params.
-    ///
-    /// No `service` is carried: the rendezvous is single-slot, so the only waiter
-    /// that can observe this is the one whose request the responder resolved.
     Resolved {
+        /// Whose addresses these are: answers about others are not merged into them.
+        service: MatterRemoteService,
         /// The candidate addresses, best-scored first and never empty. Further
-        /// deposits for the same in-flight target merge into this list, so a
+        /// deposits for the same service merge into this list, so a
         /// backend that surfaces one address per callback (Avahi, zeroconf)
         /// accumulates candidates the same way a backend that hands over a whole
         /// packet (the builtin responder) does.
@@ -992,6 +1018,28 @@ pub(crate) enum MdnsResolveState {
         sat: Option<u16>,
         long_idle: bool,
     },
+}
+
+/// The slots of all resolves.
+pub(crate) type MdnsResolves = [MdnsResolveState; MAX_RESOLVES];
+
+/// No resolves in progress.
+pub(crate) const NO_RESOLVES: MdnsResolves = [const { MdnsResolveState::Idle }; MAX_RESOLVES];
+
+/// Runs `serve` for each of the [`MAX_RESOLVES`] slots side by side, until one fails.
+///
+/// For the responders that go through the operating system, which look for each service
+/// on its own.
+#[cfg(any(feature = "zbus", feature = "zeroconf", feature = "astro-dnssd"))]
+pub(crate) async fn serve_resolve_slots<F, S>(mut serve: S) -> Result<(), Error>
+where
+    F: core::future::Future<Output = Result<(), Error>>,
+    S: FnMut(usize) -> F,
+{
+    // Boxed, as there can be many and each holds D-Bus calls.
+    let slots = core::array::from_fn::<_, MAX_RESOLVES, _>(|slot| Box::pin(serve(slot)));
+
+    crate::utils::futures::select_array(slots).await.0
 }
 
 /// How many ids one window of a

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* New: the features `max-resolves-2` to `max-resolves-32`, for controllers of many devices. They set how many mDNS resolves can be in flight at the same time, so that a peer that is gone does not hold up the others until its resolve times out. The default is still one
+  * New: `MdnsResponder::wait_resolve_request_in`, `wait_resolve_end_in`, `resolve_in_flight_in` and `try_resolve_request`, for responders that serve several resolves side by side. A responder outside of rs-matter has to do so with more than one resolve in flight, as the timeout of each runs from when it gets its slot
+  * The built-in mDNS responder sends the queries of resolves that came at about the same time together, after one random delay
+  * Fix: what an mDNS packet said about another node could be added to the addresses of the node just resolved
+  * The Avahi responder asks for the one service to resolve, rather than browse all of its type. Somebody who advertised thousands of them could hold up the resolves of all others
+  * Fix: one failed D-Bus call no longer ends the Avahi responder while it resolves
+  * The Avahi responder ends with an error when Avahi restarts, as Avahi then no longer knows the services it announced
+  * Fix: the Avahi and systemd-resolved responders kept on with a resolve nobody waited for any more, for as long as the daemon took to give up on a node that is gone
 * New: the features `max-sessions-128` and `max-sessions-256`, for controllers of many devices. After a power cut a controller opens a CASE session to each device while each device opens one to it, so it needs about two per device
 * Fix: a reliable message over UDP which nobody takes in time is dropped without an ACK, so that its sender retransmits it, rather than holding up all other messages (#723)
 * Fix: MRP retransmissions use a random jitter, so that nodes which send at the same moment do not retransmit in lockstep (#723)

@@ -203,32 +203,39 @@ impl BuiltinMdns {
         loop {
             let service = responder.wait_resolve_request().await;
 
-            // Compose the instance name straight from labels (a tiny buffer for
-            // the variable hex label; the rest are static `&str`s) - no full-name
-            // buffer + re-parse.
-            let mut label = String::<33>::new();
-            let name = NameSlice::new(service.query_name_labels(&mut label));
-
             // A small random delay before sending, as per spec (collision avoidance).
             rand_delay(crypto)?.await;
 
             let mut send_guard = send.lock().await;
             let send = &mut send_guard.0;
 
-            // Acquire the Matter transport TX buffer only for the duration of
-            // this one query, so as not to starve the Matter send loop.
-            let tx_buf = node.transport().tx_buffer();
-            let mut tx_buf = tx_buf.get().await.ok_or(ErrorCode::ResourceExhausted)?;
-            let buf = &mut *tx_buf;
+            // Those that came meanwhile need no delay of their own.
+            let mut next = Some(service);
 
-            let len = build_resolve_query(&name, buf)?;
+            while let Some(service) = next {
+                // Compose the instance name straight from labels (a tiny buffer for
+                // the variable hex label; the rest are static `&str`s) - no full-name
+                // buffer + re-parse.
+                let mut label = String::<33>::new();
+                let name = NameSlice::new(service.query_name_labels(&mut label));
 
-            for addr in broadcast_addrs(ipv4_interface, ipv6_interface) {
-                if let Err(e) = send.send_to(&buf[..len], Address::Udp(addr)).await {
-                    warn!("Failed to send mDNS query to {}: {}", addr, e);
-                } else {
-                    debug!("Sent mDNS resolve query {} to {}", name, addr);
+                // Acquire the Matter transport TX buffer only for the duration of
+                // this one query, so as not to starve the Matter send loop.
+                let tx_buf = node.transport().tx_buffer();
+                let mut tx_buf = tx_buf.get().await.ok_or(ErrorCode::ResourceExhausted)?;
+                let buf = &mut *tx_buf;
+
+                let len = build_resolve_query(&name, buf)?;
+
+                for addr in broadcast_addrs(ipv4_interface, ipv6_interface) {
+                    if let Err(e) = send.send_to(&buf[..len], Address::Udp(addr)).await {
+                        warn!("Failed to send mDNS query to {}: {}", addr, e);
+                    } else {
+                        debug!("Sent mDNS resolve query {} to {}", name, addr);
+                    }
                 }
+
+                next = responder.try_resolve_request();
             }
         }
     }
@@ -699,23 +706,20 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
         C: Crypto,
     {
         loop {
-            let ((service, node), _) = select_array(core::array::from_fn::<_, N, _>(|index| {
-                let slot = nodes[index].zip(responders[index].as_ref());
+            let ((service, node, responder), _) =
+                select_array(core::array::from_fn::<_, N, _>(|index| {
+                    let slot = nodes[index].zip(responders[index].as_ref());
 
-                async move {
-                    match slot {
-                        Some((node, responder)) => (responder.wait_resolve_request().await, node),
-                        None => pending().await,
+                    async move {
+                        match slot {
+                            Some((node, responder)) => {
+                                (responder.wait_resolve_request().await, node, responder)
+                            }
+                            None => pending().await,
+                        }
                     }
-                }
-            }))
-            .await;
-
-            // Compose the instance name straight from labels (a tiny buffer for
-            // the variable hex label; the rest are static `&str`s) - no full-name
-            // buffer + re-parse.
-            let mut label = String::<33>::new();
-            let name = NameSlice::new(service.query_name_labels(&mut label));
+                }))
+                .await;
 
             // A small random delay before sending, as per spec (collision avoidance).
             rand_delay(crypto)?.await;
@@ -723,20 +727,33 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
             let mut send_guard = send.lock().await;
             let send = &mut send_guard.0;
 
-            // Acquire the Matter transport TX buffer only for the duration of
-            // this one query, so as not to starve the Matter send loop.
-            let tx_buf = node.transport().tx_buffer();
-            let mut tx_buf = tx_buf.get().await.ok_or(ErrorCode::ResourceExhausted)?;
-            let buf = &mut *tx_buf;
+            // Those that came meanwhile need no delay of their own.
+            let mut next = Some(service);
 
-            let len = build_resolve_query(&name, buf)?;
+            while let Some(service) = next {
+                // Compose the instance name straight from labels (a tiny buffer for
+                // the variable hex label; the rest are static `&str`s) - no full-name
+                // buffer + re-parse.
+                let mut label = String::<33>::new();
+                let name = NameSlice::new(service.query_name_labels(&mut label));
 
-            for addr in broadcast_addrs(ipv4_interface, ipv6_interface) {
-                if let Err(e) = send.send_to(&buf[..len], Address::Udp(addr)).await {
-                    warn!("Failed to send mDNS query to {}: {}", addr, e);
-                } else {
-                    debug!("Sent mDNS resolve query {} to {}", name, addr);
+                // Acquire the Matter transport TX buffer only for the duration of
+                // this one query, so as not to starve the Matter send loop.
+                let tx_buf = node.transport().tx_buffer();
+                let mut tx_buf = tx_buf.get().await.ok_or(ErrorCode::ResourceExhausted)?;
+                let buf = &mut *tx_buf;
+
+                let len = build_resolve_query(&name, buf)?;
+
+                for addr in broadcast_addrs(ipv4_interface, ipv6_interface) {
+                    if let Err(e) = send.send_to(&buf[..len], Address::Udp(addr)).await {
+                        warn!("Failed to send mDNS query to {}: {}", addr, e);
+                    } else {
+                        debug!("Sent mDNS resolve query {} to {}", name, addr);
+                    }
                 }
+
+                next = responder.try_resolve_request();
             }
         }
     }

@@ -33,7 +33,7 @@ use zeroconf::txt_record::TTxtRecord;
 use zeroconf::{BrowserEvent, MdnsBrowser, ServiceDiscovery, ServiceType};
 
 use crate::error::{Error, ErrorCode};
-use crate::network::mdns::{DottedName, MdnsRemoteService};
+use crate::network::mdns::{serve_resolve_slots, DottedName, MdnsRemoteService};
 use crate::network::MatterLocalService;
 use crate::utils::futures::{select3, Coalesce};
 use crate::utils::storage;
@@ -83,7 +83,9 @@ impl ZeroconfMdns {
     pub async fn run(&mut self, node: &dyn TransportHost) -> Result<(), Error> {
         let responder = node.transport().mdns_responder();
         let mut respond = pin!(self.run_respond(node));
-        let mut resolve = pin!(Self::run_resolve(node, &responder));
+        let mut resolve = pin!(serve_resolve_slots(|slot| Self::run_resolve(
+            node, &responder, slot
+        )));
         let mut browse = pin!(Self::run_browse(node, &responder));
 
         select3(&mut respond, &mut resolve, &mut browse)
@@ -111,15 +113,16 @@ impl ZeroconfMdns {
         }
     }
 
-    /// Service operational-resolve requests: run a browser for the requested
+    /// Service the operational-resolve requests in `slot`: run a browser for the requested
     /// service's type on a worker thread and deposit the instance whose name
     /// matches the requested one, while the resolve is in flight.
     async fn run_resolve(
         node: &dyn TransportHost,
         responder: &MdnsResponder<'_>,
+        slot: usize,
     ) -> Result<(), Error> {
         loop {
-            let service = responder.wait_resolve_request().await;
+            let service = responder.wait_resolve_request_in(slot).await;
 
             let mut name_buf: storage::String<128> = storage::String::new();
             service.instance_name(&mut name_buf);
@@ -133,7 +136,7 @@ impl ZeroconfMdns {
 
             let (discovered, _stop) = Self::spawn_browser(service_type);
 
-            while node.transport().mdns_resolve_in_flight() {
+            while responder.resolve_in_flight_in(slot) {
                 Self::drain(&discovered, |svc| {
                     if svc.name() != &label {
                         return;

@@ -26,7 +26,7 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::error::{Error, ErrorCode};
-use crate::network::mdns::{DottedName, MdnsRemoteService};
+use crate::network::mdns::{serve_resolve_slots, DottedName, MdnsRemoteService};
 use crate::network::MatterLocalService;
 use crate::utils::futures::{select3, Coalesce};
 use crate::utils::storage;
@@ -69,7 +69,9 @@ impl AstroMdns {
     pub async fn run(&mut self, node: &dyn TransportHost) -> Result<(), Error> {
         let responder = node.transport().mdns_responder();
         let mut respond = core::pin::pin!(self.run_respond(node));
-        let mut resolve = core::pin::pin!(Self::run_resolve(node, &responder));
+        let mut resolve = core::pin::pin!(serve_resolve_slots(|slot| Self::run_resolve(
+            node, &responder, slot
+        )));
         let mut browse = core::pin::pin!(Self::run_browse(node, &responder));
 
         select3(&mut respond, &mut resolve, &mut browse)
@@ -97,7 +99,7 @@ impl AstroMdns {
         }
     }
 
-    /// Service operational-resolve requests.
+    /// Service the operational-resolve requests in `slot`.
     ///
     /// `astro-dnssd` has no targeted "resolve this instance" call, so we browse
     /// the requested service's type and match its instance label, then resolve
@@ -106,9 +108,10 @@ impl AstroMdns {
     async fn run_resolve(
         node: &dyn TransportHost,
         responder: &MdnsResponder<'_>,
+        slot: usize,
     ) -> Result<(), Error> {
         loop {
-            let service = responder.wait_resolve_request().await;
+            let service = responder.wait_resolve_request_in(slot).await;
 
             let mut name_buf: storage::String<128> = storage::String::new();
             service.instance_name(&mut name_buf);
@@ -121,7 +124,7 @@ impl AstroMdns {
                     ErrorCode::MdnsError
                 })?;
 
-            while node.transport().mdns_resolve_in_flight() {
+            while responder.resolve_in_flight_in(slot) {
                 match browser.recv_timeout(Duration::ZERO) {
                     Ok(svc) if svc.name == label => {
                         // Collect *all* resolved addresses; the transport picks
