@@ -2187,6 +2187,12 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                     )
                     .await?;
                 }
+                Err(e)
+                    if matches!(e.code(), ErrorCode::NoExchange)
+                        && Self::closes_session_unsolicited(packet) =>
+                {
+                    self.close_session_by_peer(packet);
+                }
                 Err(e) if matches!(e.code(), ErrorCode::NoExchange) => {
                     mrp_log!(
                         "\n>>RCV {}\n      => No valid exchange found, dropping",
@@ -2224,20 +2230,7 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                             SCStatusCodes::CloseSession,
                         )
                     {
-                        warn!(
-                            "\n>>RCV {}\n      => Close session received, removing this session",
-                            packet
-                        );
-
-                        self.transport.with_sessions(|sessions| {
-                            if let Some(session_id) = sessions
-                                .get_for_rx(&packet.peer, &packet.header.plain)
-                                .map(|sess| sess.id)
-                            {
-                                sessions.remove(session_id);
-                                self.transport().notify_session_removed();
-                            }
-                        });
+                        self.close_session_by_peer(packet);
                     } else {
                         self.transport()
                             .counters
@@ -2615,6 +2608,42 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
         });
 
         unwrap!(result)
+    }
+
+    /// Whether `packet`, for which there is no exchange, is a `CloseSession` that ends the
+    /// session it came on.
+    ///
+    /// A peer sends it on a new exchange, and gets no answer. It only counts when encrypted
+    /// with the keys of a unicast session: anybody can send an unencrypted one, and all
+    /// members of a group have its keys. That it is not a duplicate was checked before the
+    /// exchange was looked for.
+    fn closes_session_unsolicited<const N: usize>(packet: &mut Packet<N>) -> bool {
+        packet.header.plain.is_encrypted()
+            && !packet.header.plain.is_group_session()
+            && packet.header.proto.is_initiator()
+            && MessageMeta::from(&packet.header.proto).is_sc_status()
+            && Self::is_sc_status_code(
+                &mut packet.buf[packet.payload_start..],
+                SCStatusCodes::CloseSession,
+            )
+    }
+
+    /// Remove the session on which `packet`, a `CloseSession`, was received.
+    fn close_session_by_peer<const N: usize>(&self, packet: &Packet<N>) {
+        warn!(
+            "\n>>RCV {}\n      => Close session received, removing this session",
+            packet
+        );
+
+        self.transport.with_sessions(|sessions| {
+            if let Some(session_id) = sessions
+                .get_for_rx(&packet.peer, &packet.header.plain)
+                .map(|sess| sess.id)
+            {
+                sessions.remove(session_id);
+                self.transport().notify_session_removed();
+            }
+        });
     }
 
     /// Whether `payload` is a Secure Channel Status Report carrying `code`.
@@ -3232,6 +3261,235 @@ mod tests {
         ));
     }
 
+    /// A node with one CASE session, the other end of which `case_host` gives with the IDs
+    /// swapped.
+    fn case_host(local: u16, peer: u16) -> TestHost {
+        let host = TestHost(Transport::new(None));
+
+        let mut session = ReservedSession::reserve_now(&host.0, test_only_crypto()).unwrap();
+        session
+            .update(
+                local as u64,
+                peer as u64,
+                peer,
+                local,
+                Address::new(),
+                SessionMode::Case {
+                    fab_idx: NonZeroU8::new(1).unwrap(),
+                    cat_ids: Default::default(),
+                },
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        session.complete();
+
+        host
+    }
+
+    /// Have `from` send `code` on a new exchange of its only session, change the packet
+    /// with `tamper`, and hand it to `to`. Return what `to` got.
+    fn deliver_status(
+        from: &TestHost,
+        to: &TestHost,
+        code: SCStatusCodes,
+        initiator: bool,
+        tamper: impl FnOnce(&mut Packet<256>),
+    ) -> Packet<256> {
+        let mut packet = Packet::<256>::new();
+
+        from.0
+            .with_sessions(|sessions| {
+                packet.header.proto.exch_id = sessions.get_next_exch_id(test_only_crypto())?;
+                if initiator {
+                    packet.header.proto.set_initiator();
+                } else {
+                    packet.header.proto.unset_initiator();
+                }
+
+                from.0.write_packet(
+                    &test_only_crypto(),
+                    &mut packet,
+                    sessions.iter_mut().next(),
+                    None,
+                    true,
+                    |wb| sc_write(wb, code, &[]),
+                )
+            })
+            .unwrap();
+
+        let mut rx = Packet::<256>::new();
+        unwrap!(rx
+            .buf
+            .extend_from_slice(&packet.buf[packet.payload_start..]));
+        tamper(&mut rx);
+
+        let sent = rx.buf.clone();
+        receive(to, &mut rx);
+
+        let mut again = Packet::<256>::new();
+        *again.buf = sent;
+        again
+    }
+
+    /// Have `to` process `packet`, which nobody has to take over from the transport.
+    fn receive(to: &TestHost, packet: &mut Packet<256>) {
+        let runner = TransportRunner::new(to, test_only_crypto());
+        let send = IfMutex::new(network::NoNetwork);
+
+        assert!(!block_on(runner.handle_rx_packet(packet, &send)).unwrap());
+    }
+
+    fn sessions(host: &TestHost) -> usize {
+        host.0.with_sessions(|sessions| sessions.iter().count())
+    }
+
+    /// A `CloseSession` comes on a new exchange. It ends the session it came on and no other.
+    #[test]
+    fn close_session_on_a_new_exchange_removes_the_session() {
+        let (peer, host) = (case_host(1, 2), case_host(2, 1));
+
+        let mut other = ReservedSession::reserve_now(&host.0, test_only_crypto()).unwrap();
+        other
+            .update(
+                2,
+                3,
+                3,
+                4,
+                Address::new(),
+                SessionMode::Case {
+                    fab_idx: NonZeroU8::new(1).unwrap(),
+                    cat_ids: Default::default(),
+                },
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        other.complete();
+        assert_eq!(sessions(&host), 2);
+
+        deliver_status(&peer, &host, SCStatusCodes::CloseSession, true, |_| ());
+
+        host.0.with_sessions(|sessions| {
+            assert_eq!(sessions.iter().count(), 1);
+            assert_eq!(sessions.iter().next().unwrap().get_local_sess_id(), 4);
+        });
+    }
+
+    /// Any other status report without an exchange is dropped, and opens none. So is a
+    /// `CloseSession` that claims to answer something.
+    #[test]
+    fn other_status_without_an_exchange_leaves_the_session() {
+        let (peer, host) = (case_host(1, 2), case_host(2, 1));
+
+        for (code, initiator) in [
+            (SCStatusCodes::Busy, true),
+            (SCStatusCodes::InvalidParameter, true),
+            (SCStatusCodes::CloseSession, false),
+        ] {
+            deliver_status(&peer, &host, code, initiator, |_| ());
+
+            host.0.with_sessions(|sessions| {
+                assert!(!sessions.iter().next().unwrap().has_exchanges());
+            });
+        }
+    }
+
+    /// Only the peer can close a session: not somebody who changes what it sent.
+    #[test]
+    fn forged_close_session_leaves_the_session() {
+        let (peer, host) = (case_host(1, 2), case_host(2, 1));
+
+        deliver_status(&peer, &host, SCStatusCodes::CloseSession, true, |packet| {
+            *packet.buf.last_mut().unwrap() ^= 1;
+        });
+        assert_eq!(sessions(&host), 1);
+
+        // Unencrypted, on the unsecured session of a handshake
+        let host = TestHost(Transport::new(None));
+        let runner = TransportRunner::new(&host, test_only_crypto());
+        let mut packet = plain_rx_packet(
+            7,
+            1,
+            PROTO_ID_SECURE_CHANNEL,
+            OpCode::PBKDFParamRequest as u8,
+        );
+        assert!(runner.decode_packet(&mut packet).unwrap());
+        assert_eq!(sessions(&host), 1);
+
+        let mut payload = [0; 16];
+        let mut wb = WriteBuf::new(&mut payload);
+        unwrap!(sc_write(&mut wb, SCStatusCodes::CloseSession, &[]));
+        let mut packet = plain_rx_packet_on(
+            2,
+            7,
+            2,
+            PROTO_ID_SECURE_CHANNEL,
+            OpCode::StatusReport as u8,
+            false,
+            None,
+            wb.as_slice(),
+        );
+        receive(&host, &mut packet);
+        assert_eq!(sessions(&host), 1);
+    }
+
+    /// Nor can a member of a group, whose keys others have too.
+    #[test]
+    fn close_session_to_a_group_closes_nothing() {
+        let closes = |group| {
+            let mut packet = Packet::<256>::new();
+            packet.header.plain.sess_id = 2;
+            packet.header.plain.set_group_session(group);
+            packet.header.proto.proto_id = PROTO_ID_SECURE_CHANNEL;
+            packet.header.proto.proto_opcode = OpCode::StatusReport as u8;
+            packet.header.proto.set_initiator();
+
+            let mut payload = [0; 16];
+            let mut wb = WriteBuf::new(&mut payload);
+            unwrap!(sc_write(&mut wb, SCStatusCodes::CloseSession, &[]));
+            unwrap!(packet.buf.extend_from_slice(wb.as_slice()));
+
+            TransportRunner::<crate::crypto::backend::dummy::DummyCrypto>::closes_session_unsolicited(&mut packet)
+        };
+
+        assert!(closes(false));
+        assert!(!closes(true));
+    }
+
+    /// A `CloseSession` seen before does not close the session, should that still be there.
+    #[test]
+    fn replayed_close_session_leaves_the_session() {
+        let (peer, host) = (case_host(1, 2), case_host(2, 1));
+
+        let mut replay = deliver_status(&peer, &host, SCStatusCodes::CloseSession, true, |_| ());
+        assert_eq!(sessions(&host), 0);
+
+        // The same session, which has received the message's counter already
+        let host = case_host(2, 1);
+        host.0.with_sessions(|sessions| {
+            let mut rx = PacketHdr::new();
+            let mut pb = ParseBuf::new(&mut replay.buf[..]);
+            unwrap!(rx.plain.decode(&mut pb));
+            rx.proto.proto_id = PROTO_ID_SECURE_CHANNEL;
+            rx.proto.proto_opcode = OpCode::MRPStandAloneAck as u8;
+            let session = sessions.iter_mut().next().unwrap();
+            assert_eq!(
+                unwrap!(session
+                    .post_recv_undoable(&Address::new(), &rx, &mut None)
+                    .err())
+                .code(),
+                ErrorCode::NoExchange
+            );
+        });
+        receive(&host, &mut replay);
+        assert_eq!(sessions(&host), 1);
+    }
+
     /// Encode an unencrypted message from the ephemeral node ID `src`, as a peer sends it.
     fn plain_rx_packet(src: u64, ctr: u32, proto_id: u16, opcode: u8) -> Packet<256> {
         plain_rx_packet_with(src, ctr, proto_id, opcode, false, None)
@@ -3246,14 +3504,29 @@ mod tests {
         reliable: bool,
         ack: Option<u32>,
     ) -> Packet<256> {
+        plain_rx_packet_on(1, src, ctr, proto_id, opcode, reliable, ack, &[0x15, 0x18])
+    }
+
+    /// As `plain_rx_packet_with`, on the exchange `exch_id` and with `payload`.
+    #[allow(clippy::too_many_arguments)]
+    fn plain_rx_packet_on(
+        exch_id: u16,
+        src: u64,
+        ctr: u32,
+        proto_id: u16,
+        opcode: u8,
+        reliable: bool,
+        ack: Option<u32>,
+        payload: &[u8],
+    ) -> Packet<256> {
         let mut buf = [0; 256];
         let mut wb = WriteBuf::new_with(&mut buf, PacketHdr::HDR_RESERVE, PacketHdr::HDR_RESERVE);
-        unwrap!(wb.append(&[0x15, 0x18]));
+        unwrap!(wb.append(payload));
 
         let mut hdr = PacketHdr::new();
         hdr.plain.ctr = ctr;
         hdr.plain.set_src_nodeid(Some(src));
-        hdr.proto.exch_id = 1;
+        hdr.proto.exch_id = exch_id;
         hdr.proto.proto_id = proto_id;
         hdr.proto.proto_opcode = opcode;
         hdr.proto.set_initiator();

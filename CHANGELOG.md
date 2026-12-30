@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* Fix: a `CloseSession` from the peer was ignored unless it came on an exchange already open. Peers, rs-matter among them, send it on a new one, so a node kept sessions that its peers had closed
 * New: the features `max-resolves-2` to `max-resolves-32`, for controllers of many devices. They set how many mDNS resolves can be in flight at the same time, so that a peer that is gone does not hold up the others until its resolve times out. The default is still one
   * New: `MdnsResponder::wait_resolve_request_in`, `wait_resolve_end_in`, `resolve_in_flight_in` and `try_resolve_request`, for responders that serve several resolves side by side. A responder outside of rs-matter has to do so with more than one resolve in flight, as the timeout of each runs from when it gets its slot
   * The built-in mDNS responder sends the queries of resolves that came at about the same time together, after one random delay
