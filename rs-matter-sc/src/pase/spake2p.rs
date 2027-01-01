@@ -439,6 +439,12 @@ impl Spake2P {
         iterations: u32,
         a_pt_out: &mut CanonEcPoint,
     ) -> Result<ProverContext, Error> {
+        // The peer chose them, and has yet to prove anything: what it asks for
+        // blocks the executor, and a `u32` has room for hours.
+        if !(SPAKE2P_ITERATIONS_MIN..=SPAKE2P_ITERATIONS_MAX).contains(&iterations) {
+            return Err(ErrorCode::InvalidData.into());
+        }
+
         // Derive w0s and w1s from password
         let mut w0s_w1s = Spake2pW::new();
         Self::compute_w0s_w1s(&crypto, password, iterations, salt, &mut w0s_w1s)?;
@@ -1131,6 +1137,37 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn test_setup_prover_refuses_what_matter_does_not_allow() {
+        let password_bytes = 20202021u32.to_le_bytes();
+        let password_ref = Spake2pVerifierPasswordRef::new(&password_bytes);
+        let mut pa = crate::crypto::EC_POINT_ZEROED;
+        let mut setup = |iterations| {
+            Spake2P::new()
+                .setup_prover(
+                    test_only_crypto(),
+                    password_ref,
+                    &[1; 16],
+                    iterations,
+                    &mut pa,
+                )
+                .map(|_| ())
+                .map_err(|e| e.code())
+        };
+
+        // A device that asks for the most would hold up everything for hours.
+        for iterations in [
+            0,
+            SPAKE2P_ITERATIONS_MIN - 1,
+            SPAKE2P_ITERATIONS_MAX + 1,
+            u32::MAX,
+        ] {
+            assert_eq!(setup(iterations), Err(ErrorCode::InvalidData));
+        }
+        assert_eq!(setup(SPAKE2P_ITERATIONS_MIN), Ok(()));
+        assert_eq!(setup(SPAKE2P_ITERATIONS_MAX), Ok(()));
     }
 
     #[test]
